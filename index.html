@@ -70,6 +70,17 @@ header span{color:var(--mut);font-size:14px}
 .lyh canvas{flex:1;height:36px;width:100%;background:#12161a;border-radius:6px}
 .sm{min-height:40px;padding:0 10px;font-size:14px}
 .sm.on{background:var(--amb);color:#1b1407}
+.sm.solo.on{background:var(--play);color:#06261e}
+.ly.off canvas,.ly.off .f{opacity:.45}
+.ly details{margin-top:6px;background:#15191d;border:1px solid var(--line);border-radius:12px;padding:0 12px}
+.ly summary{min-height:44px;display:flex;align-items:center;cursor:pointer;color:var(--mut);font-size:15px}
+.ly summary em{color:var(--play);font-style:normal;margin-left:6px}
+.ly details[open]{padding-bottom:8px}
+.ses{display:flex;align-items:center;gap:8px;border-top:1px solid var(--line);padding:10px 0}
+.ses:first-child{border-top:0}
+.ses div{flex:1}.ses b{display:block;overflow-wrap:anywhere}.ses small{color:var(--mut)}
+.sesNew{display:flex;gap:8px;margin-bottom:8px}
+.sesNew input{flex:1;min-height:44px;background:var(--pan2);border:1px solid var(--line);border-radius:10px;padding:0 10px;font-size:16px}
 .empty{color:var(--mut);margin:4px 0}
 .meter{height:10px;background:#12161a;border-radius:6px;overflow:hidden}
 .meter b{display:block;height:100%;width:0;background:var(--play)}
@@ -161,7 +172,14 @@ header span{color:var(--mut);font-size:14px}
   <label class="chk"><input type="checkbox" id="monitor"> Ouvir entrada com efeitos (só com fone)</label>
   <div class="f"><span>Latência</span><input type="range" id="lat" min="0" max="400" step="1"><output id="latO"></output></div>
   <div class="row"><button id="calBtn">Calibrar latência</button><button id="autoLat">Usar estimativa</button></div>
-  <p class="note">Calibrar: sem fone, volume do celular alto, ambiente silencioso. O app toca cliques e mede quanto tempo levam para voltar pelo microfone. Se as camadas soarem atrasadas em relação ao clique, aumente a latência; adiantadas, diminua.</p>
+  <p class="note">Calibrar: sem fone, volume do celular alto, ambiente silencioso. O app toca cliques e mede quanto tempo levam para voltar pelo microfone. Se as camadas soarem atrasadas em relação ao clique, aumente a latência; adiantadas, diminua. Fone Bluetooth acrescenta um atraso grande e variável: prefira fone com fio, que tem praticamente o mesmo atraso do alto-falante usado na calibração.</p>
+ </section>
+
+ <section class="card">
+  <h2>Sessões</h2>
+  <div class="sesNew"><input id="sesName" maxlength="60" placeholder="Nome da sessão" aria-label="Nome da sessão"><button id="sesSave">Salvar</button></div>
+  <div id="sesList"></div>
+  <p class="note">Ficam guardadas no navegador deste celular, junto com tempo, efeitos e mixagem. Limpar os dados do site apaga as sessões; para backup, exporte em WAV.</p>
  </section>
 
  <section class="card">
@@ -170,7 +188,7 @@ header span{color:var(--mut);font-size:14px}
    <label>Repetições do loop<select id="reps"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
    <label>&nbsp;<button id="expBtn">Exportar WAV</button></label>
   </div>
-  <p class="note">Mixagem das camadas não mutadas, com efeitos e cauda do reverb no final.</p>
+  <p class="note">Mixagem das camadas audíveis (respeita mute e solo), com efeitos e cauda do reverb no final.</p>
  </section>
 </div>
 
@@ -213,11 +231,36 @@ function applyFx(f){const c=f.c;
  if(f.irSize!==S.revSize){f.conv.buffer=makeIR(c,S.revSize);f.irSize=S.revSize}
  sp(f.revLp.frequency,S.revBright,c);sp(f.revRet.gain,S.revRet,c);
  sp(f.dl.delayTime,Math.min(3.9,beatDur()*DIV[S.dlyDiv]),c);sp(f.fb.gain,S.dlyFb,c);sp(f.fbLp.frequency,S.dlyTone,c);sp(f.dlyRet.gain,S.dlyRet,c)}
-function layerNodes(c,out,f){const g=c.createGain(),r=c.createGain(),d=c.createGain();g.connect(out);g.connect(r);g.connect(d);r.connect(f.revIn);d.connect(f.dlyIn);return{g,r,d}}
-function applyLayer(ly){const n=ly.n;sp(n.g.gain,ly.mute?0:ly.vol,ctx);sp(n.r.gain,ly.rev,ctx);sp(n.d.gain,ly.dly,ctx)}
-function newLayer(){const ly={id:++uid,vol:1,mute:false,rev:S.defRev,dly:S.defDly,buf:null,src:null};ly.n=layerNodes(ctx,master,fx);applyLayer(ly);return ly}
-function killLayer(ly){stopSrc(ly);['g','r','d'].forEach(k=>{try{ly.n[k].disconnect()}catch(e){}})}
-function startLayer(ly,when){stopSrc(ly);const s=ctx.createBufferSource();s.buffer=ly.buf;s.loop=true;s.connect(ly.n.g);s.start(when,mod(when-t0,L));ly.src=s}
+/* cadeia por camada: drive > EQ 3 bandas > chorus estéreo > tremolo > volume > (master, envio reverb, envio delay) */
+const FXDEF={drive:0,lo:0,mid:0,hi:0,chMix:0,chRate:0.8,chDepth:0.5,trDepth:0,trDiv:'8'};
+const TRDIV={'4':1,'8':0.5,'8t':1/3,'16':0.25};
+function driveCurve(a){if(a<=0.001)return null;const k=1+a*40,n=2048,cv=new Float32Array(n),t=Math.tanh(k);
+ for(let i=0;i<n;i++){const x=i/(n-1)*2-1;cv[i]=Math.tanh(k*x)/t}return cv}
+function layerNodes(c,out,f){const G=()=>c.createGain(),B=(t,fr)=>{const b=c.createBiquadFilter();b.type=t;b.frequency.value=fr;return b},n={};
+ n.in=G();n.sh=c.createWaveShaper();n.sh.oversample='4x';n.post=G();
+ n.lo=B('lowshelf',200);n.mid=B('peaking',1000);n.mid.Q.value=0.9;n.hi=B('highshelf',4000);
+ n.in.connect(n.sh);n.sh.connect(n.post);n.post.connect(n.lo);n.lo.connect(n.mid);n.mid.connect(n.hi);
+ n.chOut=G();n.chWet=G();n.chWet.gain.value=0;n.hi.connect(n.chOut);
+ n.lfo=c.createOscillator();n.lfoA=G();n.lfoB=G();n.lfo.connect(n.lfoA);n.lfo.connect(n.lfoB);
+ n.d1=c.createDelay(0.05);n.d2=c.createDelay(0.05);n.d1.delayTime.value=0.014;n.d2.delayTime.value=0.019;
+ n.lfoA.connect(n.d1.delayTime);n.lfoB.connect(n.d2.delayTime);n.hi.connect(n.d1);n.hi.connect(n.d2);
+ if(c.createStereoPanner){const p1=c.createStereoPanner(),p2=c.createStereoPanner();p1.pan.value=-0.7;p2.pan.value=0.7;n.d1.connect(p1);n.d2.connect(p2);p1.connect(n.chWet);p2.connect(n.chWet)}
+ else{n.d1.connect(n.chWet);n.d2.connect(n.chWet)}
+ n.chWet.connect(n.chOut);
+ n.tr=G();n.chOut.connect(n.tr);n.tlfo=c.createOscillator();n.tlg=G();n.tlfo.connect(n.tlg);n.tlg.connect(n.tr.gain);
+ n.g=G();n.r=G();n.d=G();n.tr.connect(n.g);n.g.connect(out);n.g.connect(n.r);n.g.connect(n.d);n.r.connect(f.revIn);n.d.connect(f.dlyIn);
+ n.lfo.start();n.tlfo.start();return n}
+const audible=ly=>!ly.mute&&(ly.solo||!layers.some(l=>l.solo));
+function applyLayer(ly,c=ctx){const n=ly.n,x=ly.fx;
+ sp(n.g.gain,audible(ly)?ly.vol:0,c);sp(n.r.gain,ly.rev,c);sp(n.d.gain,ly.dly,c);
+ if(n.dr!==x.drive){n.sh.curve=driveCurve(x.drive);n.dr=x.drive}
+ sp(n.post.gain,1-0.45*x.drive,c);sp(n.lo.gain,x.lo,c);sp(n.mid.gain,x.mid,c);sp(n.hi.gain,x.hi,c);
+ sp(n.chWet.gain,x.chMix,c);sp(n.lfo.frequency,x.chRate,c);const dep=0.004*x.chDepth;sp(n.lfoA.gain,dep,c);sp(n.lfoB.gain,-dep,c);
+ sp(n.tlfo.frequency,1/(beatDur()*TRDIV[x.trDiv]),c);sp(n.tr.gain,1-x.trDepth/2,c);sp(n.tlg.gain,x.trDepth/2,c)}
+const applyAll=()=>layers.forEach(l=>applyLayer(l));
+function newLayer(){const ly={id:++uid,vol:1,mute:false,solo:false,rev:S.defRev,dly:S.defDly,fx:{...FXDEF},open:false,buf:null,src:null};ly.n=layerNodes(ctx,master,fx);applyLayer(ly);return ly}
+function killLayer(ly){stopSrc(ly);try{ly.n.lfo.stop();ly.n.tlfo.stop()}catch(e){}['in','g','r','d'].forEach(k=>{try{ly.n[k].disconnect()}catch(e){}})}
+function startLayer(ly,when){stopSrc(ly);const s=ctx.createBufferSource();s.buffer=ly.buf;s.loop=true;s.connect(ly.n.in);s.start(when,mod(when-t0,L));ly.src=s}
 function stopSrc(ly,when){if(ly.src){try{ly.src.stop(when||0)}catch(e){}ly.src=null}}
 
 /* ---------- áudio: inicialização ---------- */
@@ -276,7 +319,7 @@ function tick(){const now=ctx.currentTime,ahead=now+0.12;
  if(st==='rec'){const end=recStart+L,from=Math.round((recStart+latS())*sr),len=Math.round(L*sr);
   if(!partial&&now>=end-0.1){
    const ly=newLayer();ly.buf=toBuffer(extract(from,len));
-   const s=ctx.createBufferSource();s.buffer=ly.buf;s.connect(ly.n.g);s.start(Math.max(end,now+0.01),Math.max(0,now+0.01-end));partial={ly,s};
+   const s=ctx.createBufferSource();s.buffer=ly.buf;s.connect(ly.n.in);s.start(Math.max(end,now+0.01),Math.max(0,now+0.01-end));partial={ly,s};
   }
   if(partial&&lastFrame>=from+len+64){
    const ly=partial.ly;ly.buf=toBuffer(extract(from,len));
@@ -325,16 +368,16 @@ function wav(b){const ch=b.numberOfChannels,n=b.length,ds=n*ch*2,buf=new ArrayBu
  for(let i=0;i<n;i++)for(let c=0;c<ch;c++){const s=Math.max(-1,Math.min(1,cs[c][i]));v.setInt16(p,s<0?s*0x8000:s*0x7fff,true);p+=2}
  return new Blob([buf],{type:'audio/wav'})}
 async function exportWav(){
- const act=layers.filter(l=>!l.mute);if(!act.length){toast('Nenhuma camada ativa');return}
+ const act=layers.filter(audible);if(!act.length){toast('Nenhuma camada ativa');return}
  const btn=$('#expBtn');btn.disabled=true;btn.textContent='Renderizando...';
  try{
   const reps=+S.reps,end=L*reps,tail=Math.min(S.revSize,4)+(S.dlyFb>0.05?1.5:0.2);
   const oc=new OfflineAudioContext(2,Math.ceil((end+tail)*sr),sr);
   const cp=oc.createDynamicsCompressor();cp.threshold.value=-3;cp.knee.value=0;cp.ratio.value=20;cp.attack.value=0.002;cp.release.value=0.1;cp.connect(oc.destination);
   const m=oc.createGain();m.connect(cp);const f=buildFx(oc,m);
-  for(const ly of act){const n=layerNodes(oc,m,f);n.g.gain.value=ly.vol;n.r.gain.value=ly.rev;n.d.gain.value=ly.dly;
+  for(const ly of act){const n=layerNodes(oc,m,f);applyLayer({...ly,n},oc);
    n.g.gain.setValueAtTime(ly.vol,end-0.008);n.g.gain.linearRampToValueAtTime(0,end);
-   const s=oc.createBufferSource();s.buffer=ly.buf;s.loop=true;s.connect(n.g);s.start(0);s.stop(end)}
+   const s=oc.createBufferSource();s.buffer=ly.buf;s.loop=true;s.connect(n.in);s.start(0);s.stop(end)}
   const out=await oc.startRendering();
   const blob=wav(out),name='loop-'+S.bpm+'bpm.wav';
   const file=typeof File!=='undefined'?new File([blob],name,{type:'audio/wav'}):null;
@@ -348,19 +391,78 @@ async function exportWav(){
 function drawWave(cv,buf){const w=cv.width=cv.clientWidth*devicePixelRatio,h=cv.height=cv.clientHeight*devicePixelRatio,g=cv.getContext('2d'),d=buf.getChannelData(0),step=Math.max(1,Math.floor(d.length/w));
  g.fillStyle='#33c4a3';for(let x=0;x<w;x++){let pk=0;for(let i=x*step,e=Math.min(d.length,i+step);i<e;i++){const a=Math.abs(d[i]);if(a>pk)pk=a}
   const y=Math.max(1,pk*h);g.fillRect(x,(h-y)/2,1,y)}}
+const pct=v=>Math.round(v*100)+'%',dbf=v=>(v>0?'+':'')+(+v).toFixed(1)+' dB';
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const LFX=[['drive','Drive',0,1,0.01,pct],['lo','Graves',-12,12,0.5,dbf],['mid','Médios',-12,12,0.5,dbf],['hi','Agudos',-12,12,0.5,dbf],
+ ['chMix','Chorus',0,1,0.01,pct],['chRate','Vel. chorus',0.1,5,0.1,v=>(+v).toFixed(1)+' Hz'],['chDepth','Prof. chorus',0,1,0.01,pct],['trDepth','Tremolo',0,1,0.01,pct]];
+const fxOn=ly=>{const x=ly.fx;return x.drive>0||x.lo||x.mid||x.hi||x.chMix>0||x.trDepth>0};
+const rng=(attr,k,l,mn,mx,st,v,fmt)=>`<div class="f"><span>${l}</span><input type="range" ${attr}="${k}" min="${mn}" max="${mx}" step="${st}" value="${v}"><output>${fmt(v)}</output></div>`;
 function renderLayers(){const el=$('#layers');
  if(!layers.length){el.innerHTML='<p class="empty">Nenhuma camada. Toque em REC para gravar a primeira.</p>';return}
  el.innerHTML=layers.map((ly,i)=>`<div class="ly" data-id="${ly.id}">
-  <div class="lyh"><b>${i+1}</b><canvas></canvas><button class="sm ${ly.mute?'on':''}" data-a="mute">${ly.mute?'Mudo':'Mute'}</button><button class="sm" data-a="del" aria-label="Apagar camada">Apagar</button></div>
-  <div class="f"><span>Volume</span><input type="range" data-p="vol" min="0" max="1.5" step="0.01" value="${ly.vol}"><output>${Math.round(ly.vol*100)}%</output></div>
-  <div class="f"><span>Reverb</span><input type="range" data-p="rev" min="0" max="1" step="0.01" value="${ly.rev}"><output>${Math.round(ly.rev*100)}%</output></div>
-  <div class="f"><span>Delay</span><input type="range" data-p="dly" min="0" max="1" step="0.01" value="${ly.dly}"><output>${Math.round(ly.dly*100)}%</output></div></div>`).join('');
- el.querySelectorAll('.ly').forEach(d=>{const ly=layers.find(l=>l.id==d.dataset.id);drawWave(d.querySelector('canvas'),ly.buf)})}
-$('#layers').addEventListener('input',e=>{const p=e.target.dataset.p;if(!p)return;const ly=layers.find(l=>l.id==e.target.closest('.ly').dataset.id);
- ly[p]=+e.target.value;e.target.nextElementSibling.textContent=Math.round(ly[p]*100)+'%';applyLayer(ly)});
-$('#layers').addEventListener('click',e=>{const a=e.target.dataset.a;if(!a)return;const id=e.target.closest('.ly').dataset.id,ly=layers.find(l=>l.id==id);
- if(a==='mute'){ly.mute=!ly.mute;applyLayer(ly);renderLayers()}
- if(a==='del'){killLayer(ly);layers=layers.filter(l=>l!==ly);if(!layers.length)L=0;renderLayers();refresh()}});
+  <div class="lyh"><b>${i+1}</b><canvas></canvas><button class="sm solo" data-a="solo" aria-label="Solo">S</button><button class="sm mute" data-a="mute" aria-label="Mute">M</button><button class="sm" data-a="del">Apagar</button></div>
+  ${rng('data-p','vol','Volume',0,1.5,0.01,ly.vol,pct)}${rng('data-p','rev','Reverb',0,1,0.01,ly.rev,pct)}${rng('data-p','dly','Delay',0,1,0.01,ly.dly,pct)}
+  <details ${ly.open?'open':''}><summary>Efeitos da camada<em>${fxOn(ly)?'ativos':''}</em></summary>
+  ${LFX.map(([k,l,mn,mx,st,fmt])=>rng('data-x',k,l,mn,mx,st,ly.fx[k],fmt)).join('')}
+  <div class="f"><span>Tremolo em</span><select data-x="trDiv">${[['4','1/4'],['8','1/8'],['8t','1/8 tercina'],['16','1/16']].map(([v,t])=>`<option value="${v}" ${ly.fx.trDiv===v?'selected':''}>${t}</option>`).join('')}</select><output></output></div>
+  <button class="sm" data-a="fxreset" style="margin-top:6px">Zerar efeitos da camada</button>
+  </details></div>`).join('');
+ el.querySelectorAll('.ly').forEach(d=>{const ly=layers.find(l=>l.id==d.dataset.id);drawWave(d.querySelector('canvas'),ly.buf)});
+ layerStates()}
+function layerStates(){document.querySelectorAll('#layers .ly').forEach(d=>{const ly=layers.find(l=>l.id==d.dataset.id);if(!ly)return;
+ d.querySelector('.solo').classList.toggle('on',ly.solo);d.querySelector('.mute').classList.toggle('on',ly.mute);d.classList.toggle('off',!audible(ly));
+ d.querySelector('summary em').textContent=fxOn(ly)?'ativos':''})}
+const lyOf=e=>layers.find(l=>l.id==e.target.closest('.ly').dataset.id);
+function onLayerInput(e){const t=e.target,p=t.dataset.p,k=t.dataset.x;if(!p&&!k)return;const ly=lyOf(e);
+ if(p){ly[p]=+t.value;t.nextElementSibling.textContent=pct(ly[p])}
+ else{ly.fx[k]=k==='trDiv'?t.value:+t.value;const d=LFX.find(z=>z[0]===k);if(d)t.nextElementSibling.textContent=d[5](ly.fx[k]);layerStates()}
+ applyLayer(ly)}
+$('#layers').addEventListener('input',onLayerInput);$('#layers').addEventListener('change',onLayerInput);
+$('#layers').addEventListener('toggle',e=>{if(e.target.tagName==='DETAILS')lyOf(e).open=e.target.open},true);
+$('#layers').addEventListener('click',e=>{const a=e.target.dataset.a;if(!a)return;const ly=lyOf(e);
+ if(a==='mute'){ly.mute=!ly.mute;applyAll();layerStates()}
+ if(a==='solo'){ly.solo=!ly.solo;applyAll();layerStates()}
+ if(a==='fxreset'){ly.fx={...FXDEF};applyLayer(ly);renderLayers()}
+ if(a==='del'){killLayer(ly);layers=layers.filter(l=>l!==ly);if(!layers.length)L=0;applyAll();renderLayers();refresh()}});
+
+/* ---------- sessões (IndexedDB) ---------- */
+let dbp=null;
+const idb=()=>dbp||(dbp=new Promise((res,rej)=>{const r=indexedDB.open('looper',1);
+ r.onupgradeneeded=()=>{r.result.createObjectStore('meta',{keyPath:'id'});r.result.createObjectStore('data',{keyPath:'id'})};
+ r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)}));
+async function tx(stores,mode,fn){const db=await idb();return new Promise((res,rej)=>{const t=db.transaction(stores,mode);const q=fn(t);
+ t.oncomplete=()=>res(q&&q.result);t.onerror=()=>rej(t.error);t.onabort=()=>rej(t.error||new Error('cancelado'))})}
+const SETK=['bpm','bpb','bars','revSize','revBright','revRet','dlyDiv','dlyFb','dlyTone','dlyRet'];
+async function saveSession(){
+ if(!layers.length){toast('Grave alguma camada antes de salvar');return}
+ if(st!=='idle'){toast('Espere a gravação terminar');return}
+ const d=new Date(),id=d.getTime(),pad=n=>String(n).padStart(2,'0');
+ const name=$('#sesName').value.trim()||`Sessão ${pad(d.getDate())}/${pad(d.getMonth()+1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+ const settings={};SETK.forEach(k=>settings[k]=S[k]);
+ const meta={id,name,bpm:S.bpm,bpb:S.bpb,n:layers.length,dur:L};
+ const data={id,settings,L,layers:layers.map(l=>({vol:l.vol,mute:l.mute,solo:l.solo,rev:l.rev,dly:l.dly,fx:{...l.fx},sr:l.buf.sampleRate,pcm:l.buf.getChannelData(0).slice()}))};
+ try{try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
+  await tx(['meta','data'],'readwrite',t=>{t.objectStore('meta').put(meta);t.objectStore('data').put(data)});
+  $('#sesName').value='';toast('Sessão salva');renderSessions()}catch(e){toast('Não foi possível salvar: '+(e&&e.message||e))}}
+async function loadSession(id){
+ try{const d=await tx(['data'],'readonly',t=>t.objectStore('data').get(id));if(!d){toast('Sessão não encontrada');return}
+  stopTransport();layers.forEach(killLayer);layers=[];
+  Object.assign(S,d.settings);L=d.L;applyFx(fx);save();
+  layers=d.layers.map(x=>{const ly=newLayer();Object.assign(ly,{vol:x.vol,mute:x.mute,solo:x.solo,rev:x.rev,dly:x.dly,fx:{...FXDEF,...x.fx}});
+   const b=ctx.createBuffer(1,x.pcm.length,x.sr);b.copyToChannel(x.pcm,0);ly.buf=b;return ly});
+  applyAll();renderLayers();refresh();toast('Sessão carregada. Toque em Play.');scrollTo({top:0,behavior:'smooth'})
+ }catch(e){toast('Falha ao abrir: '+(e&&e.message||e))}}
+let delArm={id:0,t:0};
+async function delSession(id,btn){if(delArm.id!==id||Date.now()-delArm.t>3000){delArm={id,t:Date.now()};btn.textContent='Confirmar?';return}
+ await tx(['meta','data'],'readwrite',t=>{t.objectStore('meta').delete(id);t.objectStore('data').delete(id)});renderSessions()}
+async function renderSessions(){const el=$('#sesList');let list=[];
+ try{list=await tx(['meta'],'readonly',t=>t.objectStore('meta').getAll())}catch(e){el.innerHTML='<p class="empty">Armazenamento indisponível neste navegador.</p>';return}
+ list.sort((a,b)=>b.id-a.id);
+ el.innerHTML=list.length?list.map(m=>{const d=new Date(m.id);return `<div class="ses" data-id="${m.id}"><div><b>${esc(m.name)}</b><small>${d.toLocaleDateString('pt-BR')} · ${m.n} camada${m.n>1?'s':''} · ${m.bpm} BPM · ${m.dur.toFixed(1).replace('.',',')} s</small></div>
+  <button class="sm" data-s="open">Abrir</button><button class="sm" data-s="del">Apagar</button></div>`}).join(''):'<p class="empty">Nenhuma sessão salva.</p>'}
+$('#sesList').addEventListener('click',e=>{const a=e.target.dataset.s;if(!a)return;const id=+e.target.closest('.ses').dataset.id;
+ if(a==='open'){if(!ctx){toast('Ative o áudio primeiro');return}loadSession(id)}else delSession(id,e.target)});
+$('#sesSave').addEventListener('click',saveSession);
 
 const fmtHz=v=>v>=1000?(v/1000).toFixed(1)+' kHz':v+' Hz';
 const CTL={
@@ -432,7 +534,7 @@ function ui(){requestAnimationFrame(ui);if(!ctx||!analyser)return;
 
 $('#go').addEventListener('click',async()=>{try{await init();$('#start').remove();refresh();renderLayers();toast('Latência estimada: '+Math.round(latS()*1000)+' ms. Calibre em Entrada.')}
  catch(e){$('#err').textContent=e.message||String(e)}});
-syncCtl();buildDots();renderLayers();requestAnimationFrame(ui);
+syncCtl();buildDots();renderLayers();renderSessions();requestAnimationFrame(ui);
 }
 </script>
 </body>
